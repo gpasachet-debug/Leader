@@ -47,9 +47,36 @@ service cloud.firestore {
       }
     }
 
+    function isValidDailyVideoFile(data) {
+      return data.videoId is string && data.videoId.size() > 0 && data.videoId.size() <= 64
+        && data.fileName is string && data.fileName.size() > 0 && data.fileName.size() <= 200
+        && data.mimeType is string && data.mimeType.size() > 0 && data.mimeType.size() <= 64
+        && data.sizeBytes is int && data.sizeBytes > 0 && data.sizeBytes <= 26214400
+        && data.chunksCount is int && data.chunksCount > 0 && data.chunksCount <= 100
+        && data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    function isValidVideoByteChunk(data) {
+      return data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex < 100
+        && data.data is bytes && data.data.size() > 0 && data.data.size() <= 750000;
+    }
+
     match /site_config/{configId} {
       allow read: if true;
       allow create, update, delete: if isValidId(configId);
+    }
+
+    match /daily_video_files/{videoId} {
+      allow get: if isValidId(videoId);
+      allow create: if isValidId(videoId) && isValidDailyVideoFile(request.resource.data);
+      allow delete: if isValidId(videoId);
+
+      match /chunks/{chunkId} {
+        allow get: if isValidId(videoId) && isValidId(chunkId);
+        allow list: if isValidId(videoId);
+        allow create, update: if isValidId(videoId) && isValidId(chunkId) && isValidVideoByteChunk(request.resource.data);
+        allow delete: if isValidId(videoId) && isValidId(chunkId);
+      }
     }
   }
 }

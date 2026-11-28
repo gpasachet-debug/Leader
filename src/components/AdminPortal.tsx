@@ -53,10 +53,15 @@ import {
 import {
   DailyVideoData,
   DEFAULT_DAILY_VIDEO,
+  MAX_VIDEO_UPLOAD_BYTES,
   getDailyVideoConfig,
   saveDailyVideoConfig,
   removeDailyVideo,
-  getEmbedVideoUrl
+  getEmbedVideoUrl,
+  isFirestoreVideoUrl,
+  uploadVideoFileToFirestore,
+  deleteStoredVideoFile,
+  resolvePlayableVideoUrl
 } from '../services/videoConfigService';
 import {
   NotificationCase,
@@ -114,11 +119,16 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
   const [videoDescription, setVideoDescription] = useState<string>(DEFAULT_DAILY_VIDEO.description);
   const [videoCategory, setVideoCategory] = useState<string>(DEFAULT_DAILY_VIDEO.category);
   const [videoUrl, setVideoUrl] = useState<string>(DEFAULT_DAILY_VIDEO.videoUrl);
+  const [activeVideoConfig, setActiveVideoConfig] = useState<DailyVideoData>(DEFAULT_DAILY_VIDEO);
+  const [pendingVideoFile, setPendingVideoFile] = useState<File | null>(null);
+  const [pendingPreviewUrl, setPendingPreviewUrl] = useState<string>('');
+  const [resolvedCloudPreviewUrl, setResolvedCloudPreviewUrl] = useState<string>('');
+  const [uploadProgress, setUploadProgress] = useState<number>(0);
+  const [previewCodecError, setPreviewCodecError] = useState<string>('');
   const [isSavingVideo, setIsSavingVideo] = useState<boolean>(false);
   const [videoSaveSuccess, setVideoSaveSuccess] = useState<boolean>(false);
   const [videoStatusMessage, setVideoStatusMessage] = useState<string>('');
   const [localVideoFileName, setLocalVideoFileName] = useState<string>('');
-  const [previewPlaying, setPreviewPlaying] = useState<boolean>(false);
 
   // Check session storage for admin login
   useEffect(() => {
@@ -173,23 +183,83 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
   const loadVideoConfig = async () => {
     try {
       const config = await getDailyVideoConfig();
+      setActiveVideoConfig(config);
       setVideoTitle(config.title || '');
       setVideoDescription(config.description || '');
       setVideoCategory(config.category || 'Actualidad');
       setVideoUrl(config.videoUrl || '');
+      setLocalVideoFileName(config.videoFileName || '');
+      setPendingVideoFile(null);
+      setPendingPreviewUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return '';
+      });
     } catch (err) {
       console.warn('Error fetching video config:', err);
     }
   };
 
+  // Resolve Firestore-stored videos (`firestore://vid_...`) for Admin Preview when no local file is queued
+  useEffect(() => {
+    let cancelled = false;
+    let toRevoke: string | null = null;
+
+    if (pendingPreviewUrl || !videoUrl || !isFirestoreVideoUrl(videoUrl) || getEmbedVideoUrl(videoUrl)) {
+      setResolvedCloudPreviewUrl('');
+      return;
+    }
+
+    resolvePlayableVideoUrl({
+      ...activeVideoConfig,
+      videoUrl,
+    })
+      .then((res) => {
+        if (cancelled) {
+          if (res.isObjectUrl && res.src) URL.revokeObjectURL(res.src);
+          return;
+        }
+        if (res.isObjectUrl) toRevoke = res.src;
+        setResolvedCloudPreviewUrl(res.src);
+      })
+      .catch(() => {
+        if (!cancelled) setResolvedCloudPreviewUrl('');
+      });
+
+    return () => {
+      cancelled = true;
+      if (toRevoke) URL.revokeObjectURL(toRevoke);
+    };
+  }, [videoUrl, pendingPreviewUrl, activeVideoConfig]);
+
+  // Revoke local pending preview URL on change/unmount
+  useEffect(() => {
+    return () => {
+      if (pendingPreviewUrl) URL.revokeObjectURL(pendingPreviewUrl);
+    };
+  }, [pendingPreviewUrl]);
+
   const handleVideoFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file) {
-      const objectUrl = URL.createObjectURL(file);
-      setVideoUrl(objectUrl);
-      setLocalVideoFileName(file.name);
-      setVideoSaveSuccess(false);
+    e.target.value = '';
+    if (!file) return;
+
+    setVideoError('');
+    setPreviewCodecError('');
+    setVideoSaveSuccess(false);
+
+    if (file.size > MAX_VIDEO_UPLOAD_BYTES) {
+      setVideoError(
+        `El video seleccionado pesa ${(file.size / (1024 * 1024)).toFixed(
+          1
+        )} MB y supera el máximo permitido de 25 MB. Comprímelo (por ejemplo reenviándolo por WhatsApp en calidad estándar) o pega un enlace de YouTube / Shorts.`
+      );
+      return;
     }
+
+    const objectUrl = URL.createObjectURL(file);
+    setPendingVideoFile(file);
+    setPendingPreviewUrl(objectUrl);
+    setLocalVideoFileName(file.name);
   };
 
   const [videoError, setVideoError] = useState<string>('');
@@ -201,26 +271,79 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
       setVideoError('Por favor ingresa al menos un título para la cápsula o comunicado.');
       return;
     }
+    if (pendingVideoFile && previewCodecError) {
+      setVideoError(
+        'Este archivo de video tiene un códec no compatible con navegadores web. Conviértelo a MP4 (H.264) o súbelo a YouTube/Shorts y pega el enlace.'
+      );
+      return;
+    }
+
     setIsSavingVideo(true);
     setVideoSaveSuccess(false);
+    setUploadProgress(0);
+
     try {
-      await saveDailyVideoConfig({
+      const previousStorageId = activeVideoConfig.videoStorageId;
+      let nextPayload: Partial<DailyVideoData> = {
         title: videoTitle.trim(),
         description: videoDescription.trim(),
         category: videoCategory.trim() || 'Actualidad',
         videoUrl: (videoUrl || '').trim(),
         updatedAt: new Date().toISOString(),
-      });
+      };
+
+      if (pendingVideoFile) {
+        const uploaded = await uploadVideoFileToFirestore(pendingVideoFile, (pct) => {
+          setUploadProgress(pct);
+        });
+        nextPayload = {
+          ...nextPayload,
+          videoUrl: `firestore://${uploaded.videoStorageId}`,
+          videoStorageId: uploaded.videoStorageId,
+          videoChunksCount: uploaded.chunksCount,
+          videoMimeType: uploaded.mimeType,
+          videoFileName: uploaded.fileName,
+          videoSizeBytes: uploaded.sizeBytes,
+        };
+      } else if (isFirestoreVideoUrl(videoUrl) && activeVideoConfig.videoStorageId) {
+        nextPayload = {
+          ...nextPayload,
+          videoStorageId: activeVideoConfig.videoStorageId,
+          videoChunksCount: activeVideoConfig.videoChunksCount,
+          videoMimeType: activeVideoConfig.videoMimeType,
+          videoFileName: activeVideoConfig.videoFileName,
+          videoSizeBytes: activeVideoConfig.videoSizeBytes,
+        };
+      }
+
+      const saved = await saveDailyVideoConfig(nextPayload);
+      setActiveVideoConfig(saved);
+      setVideoUrl(saved.videoUrl);
+      setLocalVideoFileName(saved.videoFileName || '');
+      setPendingVideoFile(null);
+      setPendingPreviewUrl('');
+      setUploadProgress(0);
+
+      if (previousStorageId && previousStorageId !== saved.videoStorageId) {
+        deleteStoredVideoFile(previousStorageId).catch(() => {});
+      }
+
       setVideoSaveSuccess(true);
       setVideoStatusMessage(
-        (videoUrl || '').trim()
-          ? '¡Video publicado con éxito! Se visualiza con reproducción automática en la página web.'
+        saved.videoUrl
+          ? pendingVideoFile
+            ? '¡Video subido a la nube y publicado con éxito! Ya se reproduce de forma permanente en cualquier dispositivo.'
+            : '¡Publicación actualizada con éxito! Se visualiza en la página web para todos los visitantes.'
           : '¡Guardado en Modo Solo Texto! El recuadro del video ha desaparecido y el texto ocupa todo el espacio.'
       );
-      setTimeout(() => setVideoSaveSuccess(false), 5000);
+      setTimeout(() => setVideoSaveSuccess(false), 6000);
     } catch (err) {
       console.error('Error saving video:', err);
-      setVideoError('Hubo un error al guardar en la nube. Intenta nuevamente.');
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Hubo un error al guardar en la nube. Intenta nuevamente.';
+      setVideoError(msg);
     } finally {
       setIsSavingVideo(false);
     }
@@ -229,11 +352,15 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
   const handleRemovePublishedVideo = async () => {
     setIsSavingVideo(true);
     setVideoError('');
+    setPreviewCodecError('');
     setVideoSaveSuccess(false);
     try {
+      setPendingVideoFile(null);
+      setPendingPreviewUrl('');
       setVideoUrl('');
       setLocalVideoFileName('');
-      await removeDailyVideo();
+      const saved = await removeDailyVideo();
+      setActiveVideoConfig(saved);
       setVideoSaveSuccess(true);
       setVideoStatusMessage(
         '¡Video eliminado con éxito! En la página web el recuadro del video ha desaparecido y el texto se acomodó ocupando todo el espacio.'
@@ -248,6 +375,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
   };
 
   const handleResetDefaultVideo = async () => {
+    const previousStorageId = activeVideoConfig.videoStorageId;
+    setPendingVideoFile(null);
+    setPendingPreviewUrl('');
+    setPreviewCodecError('');
     setVideoTitle(DEFAULT_DAILY_VIDEO.title);
     setVideoDescription(DEFAULT_DAILY_VIDEO.description);
     setVideoCategory(DEFAULT_DAILY_VIDEO.category);
@@ -256,9 +387,13 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
     setVideoError('');
     setVideoSaveSuccess(false);
     try {
-      await saveDailyVideoConfig(DEFAULT_DAILY_VIDEO);
+      const saved = await saveDailyVideoConfig(DEFAULT_DAILY_VIDEO);
+      setActiveVideoConfig(saved);
+      if (previousStorageId) {
+        deleteStoredVideoFile(previousStorageId).catch(() => {});
+      }
       setVideoSaveSuccess(true);
-      setVideoStatusMessage('¡Video original de la CTS restaurado con éxito en la portada!');
+      setVideoStatusMessage('¡Video oficial restaurado con éxito en la portada!');
       setTimeout(() => setVideoSaveSuccess(false), 4000);
     } catch {}
   };
@@ -1342,12 +1477,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
                       <button
                         type="button"
                         onClick={() => {
-                          if (!videoUrl) setVideoUrl(DEFAULT_DAILY_VIDEO.videoUrl);
+                          if (!videoUrl && !pendingVideoFile) setVideoUrl(DEFAULT_DAILY_VIDEO.videoUrl);
                           setVideoError('');
                           setVideoSaveSuccess(false);
                         }}
                         className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-all cursor-pointer ${
-                          videoUrl
+                          videoUrl || pendingVideoFile
                             ? 'bg-gradient-to-r from-cyan-500/25 to-blue-500/25 text-cyan-200 border border-cyan-400/50 shadow-md shadow-cyan-950/40'
                             : 'text-slate-400 hover:text-white'
                         }`}
@@ -1360,7 +1495,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
                         type="button"
                         onClick={handleRemovePublishedVideo}
                         className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-all cursor-pointer ${
-                          !videoUrl
+                          !videoUrl && !pendingVideoFile
                             ? 'bg-gradient-to-r from-emerald-500/25 to-teal-500/25 text-emerald-200 border border-emerald-400/50 shadow-md shadow-emerald-950/40'
                             : 'text-slate-400 hover:text-white'
                         }`}
@@ -1375,9 +1510,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
                       <div>
                         <div className="flex items-center justify-between mb-1.5">
                           <label className="text-xs font-bold uppercase tracking-wider text-cyan-300">
-                            1. Video Informativo (Opcional)
+                            1. Video Informativo (Opcional · Máx. 25 MB)
                           </label>
-                          {videoUrl ? (
+                          {videoUrl || pendingVideoFile ? (
                             <button
                               type="button"
                               onClick={handleRemovePublishedVideo}
@@ -1398,11 +1533,17 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
                         {/* File Upload Button & Status */}
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-2">
                           <label className="flex items-center justify-center gap-2 p-3 rounded-xl border border-dashed border-cyan-500/50 hover:border-cyan-400 bg-cyan-950/30 hover:bg-cyan-950/60 text-cyan-300 text-xs font-semibold cursor-pointer transition-all">
-                            <UploadCloud className="w-4 h-4 text-cyan-400" />
-                            <span>{localVideoFileName ? 'Cambiar archivo seleccionado' : (videoUrl ? 'Cambiar video (.mp4, .webm)' : 'Subir un nuevo video (.mp4)')}</span>
+                            <UploadCloud className="w-4 h-4 text-cyan-400 shrink-0" />
+                            <span>
+                              {pendingVideoFile
+                                ? 'Cambiar video seleccionado'
+                                : videoUrl
+                                ? 'Subir nuevo video (.mp4)'
+                                : 'Subir un video (.mp4)'}
+                            </span>
                             <input
                               type="file"
-                              accept="video/mp4,video/webm,video/quicktime"
+                              accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,.m4v"
                               onChange={handleVideoFileChange}
                               className="hidden"
                             />
@@ -1410,19 +1551,23 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
 
                           <div className="flex items-center justify-between p-3 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-300 truncate">
                             <div className="flex items-center truncate">
-                              {videoUrl ? (
+                              {pendingVideoFile || videoUrl ? (
                                 <Video className="w-4 h-4 text-emerald-400 shrink-0 mr-2" />
                               ) : (
                                 <VideoOff className="w-4 h-4 text-slate-500 shrink-0 mr-2" />
                               )}
                               <span className="truncate">
-                                {localVideoFileName
-                                  ? `Archivo: ${localVideoFileName}`
-                                  : (videoUrl ? 'Video cargado activo' : 'Sin video (Solo texto)')}
+                                {pendingVideoFile
+                                  ? `Listo para subir: ${pendingVideoFile.name} (${(pendingVideoFile.size / (1024 * 1024)).toFixed(1)} MB)`
+                                  : isFirestoreVideoUrl(videoUrl)
+                                  ? `En la nube: ${localVideoFileName || 'video.mp4'}`
+                                  : videoUrl
+                                  ? 'Video cargado activo'
+                                  : 'Sin video (Solo texto)'}
                               </span>
                             </div>
 
-                            {videoUrl && (
+                            {(pendingVideoFile || videoUrl) && (
                               <button
                                 type="button"
                                 onClick={handleRemovePublishedVideo}
@@ -1435,23 +1580,48 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
                           </div>
                         </div>
 
+                        {pendingVideoFile && (
+                          <div className="mb-2 p-2.5 rounded-xl bg-amber-950/40 border border-amber-500/40 text-[11px] text-amber-200 flex items-center gap-2">
+                            <UploadCloud className="w-4 h-4 text-amber-400 shrink-0" />
+                            <span>
+                              Video seleccionado localmente. Presiona <strong className="text-white">«Guardar y Publicar en la Web»</strong> para subirlo de forma permanente a la nube.
+                            </span>
+                          </div>
+                        )}
+
+                        {previewCodecError && (
+                          <div className="mb-2 p-2.5 rounded-xl bg-rose-950/60 border border-rose-500/40 text-[11px] text-rose-200 flex items-center gap-2">
+                            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                            <span>{previewCodecError}</span>
+                          </div>
+                        )}
+
                         {/* Text URL input */}
                         <div className="relative mb-2">
                           <input
                             type="text"
-                            value={videoUrl}
+                            value={pendingVideoFile ? '' : isFirestoreVideoUrl(videoUrl) ? '' : videoUrl}
                             onChange={(e) => {
+                              setPendingVideoFile(null);
+                              setPendingPreviewUrl('');
+                              setPreviewCodecError('');
                               setVideoUrl(e.target.value);
                               setLocalVideoFileName('');
                               setVideoSaveSuccess(false);
                             }}
-                            placeholder="Pega enlace de YouTube / Shorts / Vimeo (ahorra ancho de banda) o ruta local"
+                            placeholder={
+                              pendingVideoFile
+                                ? `Archivo listo: ${pendingVideoFile.name} (o pega aquí un enlace de YouTube)`
+                                : isFirestoreVideoUrl(videoUrl)
+                                ? `Video guardado en la nube (${localVideoFileName || 'MP4'}) · Pega una URL si deseas reemplazarlo`
+                                : 'Opcional: pega enlace de YouTube / Shorts / Vimeo (ahorra datos) o ruta local'
+                            }
                             className="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-cyan-400 placeholder:text-slate-500"
                           />
                         </div>
 
                         {/* Direct Delete Video Action Button */}
-                        {videoUrl ? (
+                        {videoUrl || pendingVideoFile ? (
                           <button
                             type="button"
                             onClick={handleRemovePublishedVideo}
@@ -1477,7 +1647,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
                           type="text"
                           value={videoTitle}
                           onChange={(e) => setVideoTitle(e.target.value)}
-                          placeholder="Ej: Depósito de la CTS Noviembre 2026: Plazos y Multas SUNAFIL"
+                          placeholder="Ej: Noveno Retiro de AFP: Propuesta de hasta 4 UIT"
                           className="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-white text-xs sm:text-sm font-semibold focus:outline-none focus:border-cyan-400 placeholder:text-slate-500"
                           required
                         />
@@ -1498,9 +1668,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
                           placeholder="Ej: Laboral & Planillas, SUNAT, Vencimientos"
                           className="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-white text-xs focus:outline-none focus:border-cyan-400 mb-2"
                         />
-                        {/* Quick category badges */}
                         <div className="flex flex-wrap gap-1.5">
-                          {['Laboral & Planillas', 'Vencimientos SUNAT', 'Alerta SUNAFIL', 'SIRE & Facturación', 'Régimen MYPE'].map((cat) => (
+                          {['Laboral & Planillas', 'Vencimientos SUNAT', 'Alerta SUNAFIL', 'SIRE & Facturación', 'ACTUALIDAD'].map((cat) => (
                             <button
                               key={cat}
                               type="button"
@@ -1527,6 +1696,22 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
                         />
                       </div>
 
+                      {/* Upload Progress Bar */}
+                      {isSavingVideo && uploadProgress > 0 && (
+                        <div className="p-3 rounded-xl bg-cyan-950/60 border border-cyan-500/40 space-y-1.5">
+                          <div className="flex items-center justify-between text-xs text-cyan-200 font-semibold">
+                            <span>Subiendo video a la nube de Leader...</span>
+                            <span className="font-mono">{uploadProgress}%</span>
+                          </div>
+                          <div className="w-full h-2 bg-slate-900 rounded-full overflow-hidden">
+                            <div
+                              className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all duration-200"
+                              style={{ width: `${uploadProgress}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
+
                       {/* Error banner */}
                       {videoError && (
                         <div className="p-3 rounded-xl bg-rose-950/80 border border-rose-500/50 text-rose-300 text-xs flex items-center gap-2">
@@ -1550,12 +1735,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
                             type="button"
                             onClick={handleResetDefaultVideo}
                             className="px-3 py-2 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition-colors cursor-pointer"
-                            title="Restaurar el video oficial de la CTS"
+                            title="Restaurar el video oficial de Leader"
                           >
-                            Restaurar video original (CTS)
+                            Restaurar video oficial
                           </button>
 
-                          {videoUrl && (
+                          {(videoUrl || pendingVideoFile) && (
                             <button
                               type="button"
                               onClick={handleRemovePublishedVideo}
@@ -1573,7 +1758,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
                           className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-emerald-500 hover:from-emerald-500 hover:to-emerald-400 text-white font-bold text-xs sm:text-sm shadow-lg shadow-emerald-950/60 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50"
                         >
                           <Save className="w-4 h-4" />
-                          {isSavingVideo ? 'Publicando...' : 'Guardar y Publicar en la Web'}
+                          {isSavingVideo
+                            ? uploadProgress > 0
+                              ? `Subiendo (${uploadProgress}%)...`
+                              : 'Publicando...'
+                            : 'Guardar y Publicar en la Web'}
                         </button>
                       </div>
                     </form>
@@ -1583,65 +1772,90 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
                   <div className="lg:col-span-5 flex flex-col items-center">
                     <span className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-2 flex items-center gap-1.5">
                       <Eye className="w-3.5 h-3.5 text-cyan-400" />
-                      {videoUrl ? 'Previsualización del Video (Formato 9:16)' : 'Previsualización: Modo Solo Texto'}
+                      {videoUrl || pendingVideoFile
+                        ? 'Previsualización del Video (Formato 9:16)'
+                        : 'Previsualización: Modo Solo Texto'}
                     </span>
 
-                    {videoUrl ? (
-                      <div className="relative w-full max-w-[270px] aspect-[9/16] rounded-3xl overflow-hidden bg-black border-2 border-cyan-500/50 shadow-2xl shadow-cyan-950/60">
-                        {getEmbedVideoUrl(videoUrl) ? (
-                          <iframe
-                            key={videoUrl}
-                            src={getEmbedVideoUrl(videoUrl) || ''}
-                            title={videoTitle || 'Video informativo'}
-                            className="w-full h-full border-0"
-                            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                            allowFullScreen
-                          />
-                        ) : (
-                          <video
-                            key={videoUrl}
-                            src={videoUrl}
-                            controls
-                            playsInline
-                            className="w-full h-full object-cover"
-                          />
-                        )}
-                        <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between pointer-events-none">
-                          <span className="px-2 py-0.5 rounded-full bg-black/60 backdrop-blur-md border border-cyan-400/40 text-[9px] font-bold text-cyan-300 uppercase">
-                            {videoCategory || 'Actualidad'}
-                          </span>
-                          <span className="px-1.5 py-0.5 rounded bg-emerald-950/80 text-[8px] font-bold text-emerald-300 border border-emerald-500/40">
-                            En Vivo
-                          </span>
-                        </div>
-                      </div>
-                    ) : (
-                      /* Text-only preview */
-                      <div className="w-full max-w-[310px] rounded-3xl bg-[#061022] border-2 border-cyan-500/40 p-5 shadow-xl text-left space-y-3">
-                        <div className="flex items-center justify-between">
-                          <span className="px-2.5 py-1 rounded-full bg-cyan-950 border border-cyan-400/30 text-[10px] font-bold text-cyan-300 uppercase">
-                            {videoCategory || 'Actualidad'}
-                          </span>
-                          <span className="text-[10px] text-emerald-400 font-semibold flex items-center gap-1">
-                            <CheckCircle2 className="w-3 h-3" />
-                            Solo Texto
-                          </span>
-                        </div>
+                    {(() => {
+                      const embedPreview = !pendingPreviewUrl ? getEmbedVideoUrl(videoUrl) : null;
+                      const activePreviewSrc =
+                        pendingPreviewUrl ||
+                        resolvedCloudPreviewUrl ||
+                        (isFirestoreVideoUrl(videoUrl) ? '' : videoUrl);
 
-                        <h5 className="text-sm font-bold text-white line-clamp-2 leading-tight">
-                          {videoTitle}
-                        </h5>
+                      if (videoUrl || pendingVideoFile) {
+                        return (
+                          <div className="relative w-full max-w-[270px] aspect-[9/16] rounded-3xl overflow-hidden bg-black border-2 border-cyan-500/50 shadow-2xl shadow-cyan-950/60">
+                            {embedPreview ? (
+                              <iframe
+                                key={embedPreview}
+                                src={embedPreview}
+                                title={videoTitle || 'Video informativo'}
+                                className="w-full h-full border-0"
+                                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                                allowFullScreen
+                              />
+                            ) : activePreviewSrc ? (
+                              <video
+                                key={activePreviewSrc}
+                                src={activePreviewSrc}
+                                controls
+                                playsInline
+                                onError={() => {
+                                  if (pendingVideoFile) {
+                                    setPreviewCodecError(
+                                      'El formato o códec de este video no es compatible con el navegador web (usa MP4 con video H.264 / audio AAC).'
+                                    );
+                                  }
+                                }}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <div className="w-full h-full flex flex-col items-center justify-center text-slate-400 text-xs px-4 text-center">
+                                <RefreshCw className="w-6 h-6 animate-spin text-cyan-400 mb-2" />
+                                <span>Cargando vista previa desde la nube...</span>
+                              </div>
+                            )}
+                            <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between pointer-events-none">
+                              <span className="px-2 py-0.5 rounded-full bg-black/60 backdrop-blur-md border border-cyan-400/40 text-[9px] font-bold text-cyan-300 uppercase">
+                                {videoCategory || 'Actualidad'}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-950/80 text-[8px] font-bold text-emerald-300 border border-emerald-500/40">
+                                {pendingVideoFile ? 'Sin Publicar' : 'En Vivo'}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      }
 
-                        <div className="text-xs text-slate-300 bg-slate-900/80 p-3 rounded-xl border border-slate-800 line-clamp-5 leading-relaxed">
-                          {videoDescription || 'Sin descripción ingresada.'}
-                        </div>
+                      return (
+                        <div className="w-full max-w-[310px] rounded-3xl bg-[#061022] border-2 border-cyan-500/40 p-5 shadow-xl text-left space-y-3">
+                          <div className="flex items-center justify-between">
+                            <span className="px-2.5 py-1 rounded-full bg-cyan-950 border border-cyan-400/30 text-[10px] font-bold text-cyan-300 uppercase">
+                              {videoCategory || 'Actualidad'}
+                            </span>
+                            <span className="text-[10px] text-emerald-400 font-semibold flex items-center gap-1">
+                              <CheckCircle2 className="w-3 h-3" />
+                              Solo Texto
+                            </span>
+                          </div>
 
-                        <div className="p-2.5 rounded-xl bg-cyan-950/40 border border-cyan-500/30 text-[10px] text-cyan-300 flex items-center gap-2">
-                          <VideoOff className="w-4 h-4 text-cyan-400 shrink-0" />
-                          <span>El recuadro de video desaparecerá en la web pública.</span>
+                          <h5 className="text-sm font-bold text-white line-clamp-2 leading-tight">
+                            {videoTitle}
+                          </h5>
+
+                          <div className="text-xs text-slate-300 bg-slate-900/80 p-3 rounded-xl border border-slate-800 line-clamp-5 leading-relaxed">
+                            {videoDescription || 'Sin descripción ingresada.'}
+                          </div>
+
+                          <div className="p-2.5 rounded-xl bg-cyan-950/40 border border-cyan-500/30 text-[10px] text-cyan-300 flex items-center gap-2">
+                            <VideoOff className="w-4 h-4 text-cyan-400 shrink-0" />
+                            <span>El recuadro de video desaparecerá en la web pública.</span>
+                          </div>
                         </div>
-                      </div>
-                    )}
+                      );
+                    })()}
 
                     <div className="mt-3 text-center max-w-[270px]">
                       <p className="text-xs font-bold text-white truncate">{videoTitle}</p>

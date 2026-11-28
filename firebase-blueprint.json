@@ -96,7 +96,31 @@
         },
         "videoUrl": {
           "type": "string",
-          "description": "Ruta local o URL pública del video a reproducir"
+          "description": "Ruta local, URL pública o referencia firestore:// del video a reproducir"
+        },
+        "dateFormatted": {
+          "type": "string",
+          "description": "Mes/fecha formateada de publicación"
+        },
+        "videoStorageId": {
+          "type": "string",
+          "description": "Identificador del video almacenado en fragmentos binarios dentro de daily_video_files"
+        },
+        "videoChunksCount": {
+          "type": "number",
+          "description": "Cantidad de fragmentos binarios almacenados"
+        },
+        "videoMimeType": {
+          "type": "string",
+          "description": "Tipo MIME del video (ej. video/mp4)"
+        },
+        "videoFileName": {
+          "type": "string",
+          "description": "Nombre original del archivo de video subido"
+        },
+        "videoSizeBytes": {
+          "type": "number",
+          "description": "Tamaño del archivo de video en bytes"
         },
         "updatedAt": {
           "type": "string",
@@ -104,6 +128,54 @@
         }
       },
       "required": ["title"]
+    },
+    "DailyVideoFile": {
+      "title": "DailyVideoFile",
+      "description": "Metadatos de un archivo de video informativo subido desde el panel administrativo",
+      "type": "object",
+      "properties": {
+        "videoId": {
+          "type": "string",
+          "description": "Identificador único del video subido"
+        },
+        "fileName": {
+          "type": "string",
+          "description": "Nombre original del archivo"
+        },
+        "mimeType": {
+          "type": "string",
+          "description": "Tipo MIME (video/mp4, video/webm, etc.)"
+        },
+        "sizeBytes": {
+          "type": "number",
+          "description": "Peso total del archivo en bytes"
+        },
+        "chunksCount": {
+          "type": "number",
+          "description": "Total de fragmentos binarios en la subcolección chunks"
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "Fecha de carga en formato ISO"
+        }
+      },
+      "required": ["videoId", "fileName", "mimeType", "sizeBytes", "chunksCount", "createdAt"]
+    },
+    "VideoByteChunk": {
+      "title": "VideoByteChunk",
+      "description": "Fragmento binario (Bytes) de un archivo de video almacenado en Firestore",
+      "type": "object",
+      "properties": {
+        "chunkIndex": {
+          "type": "number",
+          "description": "Índice secuencial del fragmento (0..N-1)"
+        },
+        "data": {
+          "type": "string",
+          "description": "Bytes binarios del fragmento de video"
+        }
+      },
+      "required": ["chunkIndex", "data"]
     },
     "SunatNotificationCase": {
       "title": "SunatNotificationCase",
@@ -218,6 +290,18 @@
         "$ref": "#/entities/DailyVideoConfig"
       },
       "description": "Configuraciones globales dinámicas del sitio (daily_video y analytics)"
+    },
+    "/daily_video_files/{videoId}": {
+      "schema": {
+        "$ref": "#/entities/DailyVideoFile"
+      },
+      "description": "Metadatos de videos informativos subidos desde el panel administrativo"
+    },
+    "/daily_video_files/{videoId}/chunks/{chunkId}": {
+      "schema": {
+        "$ref": "#/entities/VideoByteChunk"
+      },
+      "description": "Fragmentos binarios del video informativo almacenado en Firestore"
     }
   }
 }

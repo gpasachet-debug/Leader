@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion } from 'motion/react';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import {
@@ -12,46 +12,67 @@ import {
   Calendar,
   ShieldAlert,
   CheckCircle2,
-  FileText
+  Loader2,
+  AlertCircle
 } from 'lucide-react';
 import {
   DailyVideoData,
   DEFAULT_DAILY_VIDEO,
   getDailyVideoConfig,
   normalizeVideoUrl,
-  getEmbedVideoUrl
+  getEmbedVideoUrl,
+  isFirestoreVideoUrl,
+  resolvePlayableVideoUrl
 } from '../services/videoConfigService';
 import posterMeetingImg from '../assets/images/business_growth_meeting_1794215306152.webp';
 
 export const DailyVideoSection: React.FC = () => {
-  // Synchronous initialization from localStorage prevents flash of default video when deleted
   const [videoData, setVideoData] = useState<DailyVideoData>(() => {
     try {
       const local = localStorage.getItem('leader_daily_video_config');
       if (local) {
         const parsed = JSON.parse(local);
+        const normalizedUrl =
+          typeof parsed.videoUrl === 'string'
+            ? normalizeVideoUrl(parsed.videoUrl)
+            : DEFAULT_DAILY_VIDEO.videoUrl;
+        const hasCloud = isFirestoreVideoUrl(normalizedUrl);
         return {
           title: parsed.title ?? DEFAULT_DAILY_VIDEO.title,
           description: parsed.description ?? DEFAULT_DAILY_VIDEO.description,
           category: parsed.category ?? DEFAULT_DAILY_VIDEO.category,
-          videoUrl: typeof parsed.videoUrl === 'string' ? normalizeVideoUrl(parsed.videoUrl) : DEFAULT_DAILY_VIDEO.videoUrl,
+          videoUrl: normalizedUrl,
           dateFormatted: parsed.dateFormatted ?? DEFAULT_DAILY_VIDEO.dateFormatted,
           updatedAt: parsed.updatedAt ?? DEFAULT_DAILY_VIDEO.updatedAt,
+          videoStorageId: hasCloud ? parsed.videoStorageId : undefined,
+          videoChunksCount: hasCloud ? parsed.videoChunksCount : undefined,
+          videoMimeType: hasCloud ? parsed.videoMimeType : undefined,
+          videoFileName: hasCloud ? parsed.videoFileName : undefined,
+          videoSizeBytes: hasCloud ? parsed.videoSizeBytes : undefined,
         };
       }
-    } catch {}
+    } catch {
+      // ignore
+    }
     return DEFAULT_DAILY_VIDEO;
   });
 
+  const [resolvedVideoSrc, setResolvedVideoSrc] = useState<string>(() => {
+    if (!videoData.videoUrl || getEmbedVideoUrl(videoData.videoUrl)) return '';
+    return isFirestoreVideoUrl(videoData.videoUrl) ? '' : videoData.videoUrl;
+  });
+  const [isResolvingVideo, setIsResolvingVideo] = useState<boolean>(false);
+  const [videoLoadError, setVideoLoadError] = useState<boolean>(false);
+
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
-  const [isMuted, setIsMuted] = useState<boolean>(true); // start muted for friendly autoplay
+  const [isMuted, setIsMuted] = useState<boolean>(true);
   const [progress, setProgress] = useState<number>(0);
   const [duration, setDuration] = useState<number>(0);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const sectionRef = useRef<HTMLElement>(null);
+  const isInViewRef = useRef<boolean>(false);
 
-  // Check whether a video is actively published
   const hasVideo = Boolean(videoData.videoUrl && videoData.videoUrl.trim().length > 0);
   const embedUrl = hasVideo ? getEmbedVideoUrl(videoData.videoUrl) : null;
 
@@ -59,24 +80,21 @@ export const DailyVideoSection: React.FC = () => {
   useEffect(() => {
     let isMounted = true;
 
-    // Initial async fetch from Firestore
     getDailyVideoConfig().then((data) => {
       if (isMounted) setVideoData(data);
     });
 
-    // 1. Reactive in-app window event (instant 0ms update when saving in Admin Portal)
     const handleUpdate = (e: Event) => {
       const customEvent = e as CustomEvent<DailyVideoData>;
       if (customEvent.detail) {
         setVideoData(customEvent.detail);
-        if (videoRef.current) {
-          videoRef.current.load();
-        }
+        setProgress(0);
+        setDuration(0);
+        setIsPlaying(false);
       }
     };
     window.addEventListener('leader_daily_video_updated', handleUpdate);
 
-    // 2. Real-time Firestore document listener across all sessions
     let unsubscribeFirestore: (() => void) | undefined;
     try {
       const docRef = doc(db, 'site_config', 'daily_video');
@@ -86,22 +104,35 @@ export const DailyVideoSection: React.FC = () => {
           if (!isMounted) return;
           if (snap.exists()) {
             const data = snap.data() as Partial<DailyVideoData>;
+            const normalizedUrl =
+              typeof data.videoUrl === 'string' ? normalizeVideoUrl(data.videoUrl) : '';
+            const hasCloud = isFirestoreVideoUrl(normalizedUrl);
             const clean: DailyVideoData = {
               title: data.title ?? DEFAULT_DAILY_VIDEO.title,
               description: data.description ?? DEFAULT_DAILY_VIDEO.description,
               category: data.category ?? DEFAULT_DAILY_VIDEO.category,
-              videoUrl: typeof data.videoUrl === 'string' ? normalizeVideoUrl(data.videoUrl) : '',
+              videoUrl: normalizedUrl,
               dateFormatted: data.dateFormatted ?? DEFAULT_DAILY_VIDEO.dateFormatted,
               updatedAt: data.updatedAt ?? new Date().toISOString(),
+              videoStorageId: hasCloud ? data.videoStorageId : undefined,
+              videoChunksCount: hasCloud ? data.videoChunksCount : undefined,
+              videoMimeType: hasCloud ? data.videoMimeType : undefined,
+              videoFileName: hasCloud ? data.videoFileName : undefined,
+              videoSizeBytes: hasCloud ? data.videoSizeBytes : undefined,
             };
             setVideoData(clean);
             try {
               localStorage.setItem('leader_daily_video_config', JSON.stringify(clean));
-            } catch {}
+            } catch {
+              // ignore
+            }
           }
         },
         (error) => {
-          console.warn('Firestore daily_video listener offline/unavailable, using local fallback:', error.message);
+          console.warn(
+            'Firestore daily_video listener offline/unavailable, using local fallback:',
+            error.message
+          );
         }
       );
     } catch (err) {
@@ -115,48 +146,118 @@ export const DailyVideoSection: React.FC = () => {
     };
   }, []);
 
+  // Resolve playable video source (static URL, or download/cache Blob from Firestore)
+  useEffect(() => {
+    let cancelled = false;
+    let objectUrlToRevoke: string | null = null;
+
+    if (!hasVideo || embedUrl) {
+      setResolvedVideoSrc('');
+      setIsResolvingVideo(false);
+      setVideoLoadError(false);
+      return;
+    }
+
+    if (!isFirestoreVideoUrl(videoData.videoUrl)) {
+      setResolvedVideoSrc(videoData.videoUrl);
+      setIsResolvingVideo(false);
+      setVideoLoadError(false);
+      return;
+    }
+
+    setIsResolvingVideo(true);
+    setVideoLoadError(false);
+    setResolvedVideoSrc('');
+
+    resolvePlayableVideoUrl(videoData)
+      .then((res) => {
+        if (cancelled) {
+          if (res.isObjectUrl && res.src) URL.revokeObjectURL(res.src);
+          return;
+        }
+        if (res.isObjectUrl) objectUrlToRevoke = res.src;
+        setResolvedVideoSrc(res.src);
+        setIsResolvingVideo(false);
+      })
+      .catch((err) => {
+        console.error('Error loading uploaded video from cloud:', err);
+        if (!cancelled) {
+          setIsResolvingVideo(false);
+          setVideoLoadError(true);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      if (objectUrlToRevoke) {
+        URL.revokeObjectURL(objectUrlToRevoke);
+      }
+    };
+  }, [
+    hasVideo,
+    embedUrl,
+    videoData.videoUrl,
+    videoData.videoStorageId,
+    videoData.videoChunksCount,
+    videoData.videoMimeType,
+  ]);
+
+  // Trigger clean reload whenever resolvedVideoSrc changes
+  useEffect(() => {
+    if (resolvedVideoSrc && videoRef.current) {
+      setVideoLoadError(false);
+      videoRef.current.load();
+    }
+  }, [resolvedVideoSrc]);
+
   // Autoplay automatically once the user scrolls into view
   useEffect(() => {
-    if (!hasVideo || !videoRef.current) return;
+    if (!hasVideo || embedUrl || !resolvedVideoSrc || !videoRef.current) return;
     const videoElement = videoRef.current;
+
+    const tryAutoPlay = () => {
+      videoElement.muted = isMuted;
+      const playPromise = videoElement.play();
+      if (playPromise !== undefined) {
+        playPromise
+          .then(() => {
+            setIsPlaying(true);
+          })
+          .catch(() => {
+            videoElement.muted = true;
+            setIsMuted(true);
+            videoElement
+              .play()
+              .then(() => setIsPlaying(true))
+              .catch(() => {});
+          });
+      }
+    };
 
     const observer = new IntersectionObserver(
       (entries) => {
         entries.forEach((entry) => {
+          isInViewRef.current = entry.isIntersecting;
           if (entry.isIntersecting) {
-            videoElement.muted = isMuted;
-            const playPromise = videoElement.play();
-            if (playPromise !== undefined) {
-              playPromise
-                .then(() => {
-                  setIsPlaying(true);
-                })
-                .catch((err) => {
-                  console.log('Autoplay muted attempt:', err);
-                  videoElement.muted = true;
-                  setIsMuted(true);
-                  videoElement.play().then(() => setIsPlaying(true)).catch(() => {});
-                });
-            }
+            tryAutoPlay();
           } else {
             videoElement.pause();
             setIsPlaying(false);
           }
         });
       },
-      {
-        threshold: 0.3,
-      }
+      { threshold: 0.3 }
     );
 
     observer.observe(videoElement);
     return () => {
+      isInViewRef.current = false;
       observer.disconnect();
     };
-  }, [hasVideo, videoData.videoUrl, isMuted]);
+  }, [hasVideo, embedUrl, resolvedVideoSrc, isMuted]);
 
   const togglePlay = () => {
-    if (!videoRef.current) return;
+    if (!videoRef.current || !resolvedVideoSrc) return;
     if (isPlaying) {
       videoRef.current.pause();
       setIsPlaying(false);
@@ -189,6 +290,13 @@ export const DailyVideoSection: React.FC = () => {
   const handleLoadedMetadata = () => {
     if (videoRef.current) {
       setDuration(videoRef.current.duration);
+      if (isInViewRef.current && videoRef.current.paused) {
+        videoRef.current.muted = isMuted;
+        videoRef.current
+          .play()
+          .then(() => setIsPlaying(true))
+          .catch(() => {});
+      }
     }
   };
 
@@ -198,10 +306,8 @@ export const DailyVideoSection: React.FC = () => {
   };
 
   const handleFullscreen = () => {
-    if (videoRef.current) {
-      if (videoRef.current.requestFullscreen) {
-        videoRef.current.requestFullscreen();
-      }
+    if (videoRef.current?.requestFullscreen) {
+      videoRef.current.requestFullscreen();
     }
   };
 
@@ -222,7 +328,6 @@ export const DailyVideoSection: React.FC = () => {
       <div className="absolute bottom-10 left-10 w-[25rem] h-[25rem] bg-emerald-600/10 rounded-full blur-3xl pointer-events-none" />
 
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 relative z-10">
-        
         {/* Section Header */}
         <div className="text-center max-w-3xl mx-auto mb-10 sm:mb-12">
           <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-cyan-950/80 border border-cyan-500/40 text-cyan-300 text-xs font-bold uppercase tracking-wider mb-3 shadow-md">
@@ -230,21 +335,18 @@ export const DailyVideoSection: React.FC = () => {
             {hasVideo ? 'Cápsula Informativa en Video' : 'Actualidad & Consejo Tributario'}
           </div>
           <h2 className="text-2xl sm:text-3xl lg:text-4xl font-extrabold text-white tracking-tight leading-tight">
-            Actualidad y Consejos <span className="bg-gradient-to-r from-cyan-400 to-emerald-400 bg-clip-text text-transparent">del Día</span>
+            Actualidad y Consejos{' '}
+            <span className="bg-gradient-to-r from-cyan-400 to-emerald-400 bg-clip-text text-transparent">
+              del Día
+            </span>
           </h2>
           <p className="mt-2 text-xs sm:text-sm text-slate-300 leading-relaxed text-balance">
             Orientación oportuna sobre normativas laborales, tributarias y plazos SUNAT / SUNAFIL presentada por el equipo de Leader Consultores.
           </p>
         </div>
 
-        {/* 
-          Conditional Presentation:
-          Case 1 (hasVideo): 2 Columns (Vertical reel player on left + text on right)
-          Case 2 (!hasVideo): Video box completely disappears, text expands and replaces the entire space!
-        */}
         {hasVideo ? (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center max-w-5xl mx-auto">
-            
             {/* Left Column: Vertical Video Player (9:16 Aspect Ratio) */}
             <div className="lg:col-span-5 flex justify-center">
               <div className="relative w-full max-w-[310px] sm:max-w-[340px] aspect-[9/16] rounded-3xl overflow-hidden bg-black border-2 border-cyan-500/50 shadow-2xl shadow-cyan-950/60 group">
@@ -259,10 +361,9 @@ export const DailyVideoSection: React.FC = () => {
                   />
                 ) : (
                   <>
-                    {/* Video Element with preload=metadata to save bandwidth */}
                     <video
                       ref={videoRef}
-                      src={videoData.videoUrl}
+                      src={resolvedVideoSrc || undefined}
                       preload="metadata"
                       playsInline
                       muted={isMuted}
@@ -270,13 +371,39 @@ export const DailyVideoSection: React.FC = () => {
                       onTimeUpdate={handleTimeUpdate}
                       onLoadedMetadata={handleLoadedMetadata}
                       onEnded={handleVideoEnded}
+                      onError={() => {
+                        if (resolvedVideoSrc) {
+                          setVideoLoadError(true);
+                          setIsPlaying(false);
+                        }
+                      }}
                       className="w-full h-full object-cover cursor-pointer"
                       onClick={togglePlay}
                       poster={posterMeetingImg}
                     />
 
-                    {/* Big Play Overlay when paused */}
-                    {!isPlaying && (
+                    {/* Loading cloud video chunks overlay */}
+                    {isResolvingVideo && (
+                      <div className="absolute inset-0 bg-black/60 backdrop-blur-[2px] flex flex-col items-center justify-center z-20 text-center px-4">
+                        <Loader2 className="w-10 h-10 text-cyan-400 animate-spin mb-2" />
+                        <span className="text-xs font-bold text-white uppercase tracking-wider">
+                          Cargando cápsula en video...
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Error overlay if incompatible/broken */}
+                    {videoLoadError && !isResolvingVideo && (
+                      <div className="absolute inset-0 bg-black/75 flex flex-col items-center justify-center z-20 text-center px-5 gap-2">
+                        <AlertCircle className="w-8 h-8 text-amber-400" />
+                        <span className="text-xs font-semibold text-white">
+                          No se pudo reproducir el video en este navegador.
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Big Play Overlay when paused & ready */}
+                    {!isPlaying && !isResolvingVideo && !videoLoadError && resolvedVideoSrc && (
                       <div
                         onClick={togglePlay}
                         className="absolute inset-0 bg-black/45 backdrop-blur-[2px] flex flex-col items-center justify-center cursor-pointer transition-opacity"
@@ -306,7 +433,6 @@ export const DailyVideoSection: React.FC = () => {
 
                     {/* Bottom In-Video Controls Bar */}
                     <div className="absolute bottom-0 inset-x-0 p-3 bg-gradient-to-t from-black/95 via-black/60 to-transparent flex flex-col gap-2 z-10">
-                      {/* Progress track */}
                       <div className="w-full h-1 bg-white/30 rounded-full overflow-hidden">
                         <div
                           className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all duration-150"
@@ -330,12 +456,20 @@ export const DailyVideoSection: React.FC = () => {
                             className="p-1 rounded-md hover:bg-white/20 transition-colors cursor-pointer"
                             title={isMuted ? 'Activar sonido' : 'Silenciar'}
                           >
-                            {isMuted ? <VolumeX className="w-4 h-4 text-rose-400" /> : <Volume2 className="w-4 h-4 text-emerald-400" />}
+                            {isMuted ? (
+                              <VolumeX className="w-4 h-4 text-rose-400" />
+                            ) : (
+                              <Volume2 className="w-4 h-4 text-emerald-400" />
+                            )}
                           </button>
                         </div>
 
                         <div className="flex items-center gap-2 text-[10px] text-slate-300 font-mono">
-                          {duration > 0 && <span>{formatSeconds((duration * progress) / 100)} / {formatSeconds(duration)}</span>}
+                          {duration > 0 && (
+                            <span>
+                              {formatSeconds((duration * progress) / 100)} / {formatSeconds(duration)}
+                            </span>
+                          )}
                           <button
                             type="button"
                             onClick={handleFullscreen}
@@ -354,7 +488,6 @@ export const DailyVideoSection: React.FC = () => {
 
             {/* Right Column: Informative Content & Direct Consultation */}
             <div className="lg:col-span-7 flex flex-col justify-center space-y-5">
-              
               <div className="inline-flex items-center gap-2 px-3 py-1 rounded-lg bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 text-xs font-semibold w-fit">
                 <ShieldAlert className="w-3.5 h-3.5" />
                 <span>Obligación Vigente para Empresas y Negocios</span>
@@ -364,7 +497,7 @@ export const DailyVideoSection: React.FC = () => {
                 <h3 className="text-xl sm:text-2xl md:text-3xl font-black text-white leading-snug">
                   {videoData.title}
                 </h3>
-                <p className="mt-3 text-xs sm:text-sm text-slate-300 leading-relaxed bg-[#0A1832] p-4 rounded-2xl border border-slate-700/80 shadow-md">
+                <p className="mt-3 text-xs sm:text-sm text-slate-300 leading-relaxed bg-[#0A1832] p-4 rounded-2xl border border-slate-700/80 shadow-md whitespace-pre-line">
                   {videoData.description}
                 </p>
               </div>
@@ -375,7 +508,9 @@ export const DailyVideoSection: React.FC = () => {
                   <CheckCircle2 className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
                   <div>
                     <span className="font-bold text-white block">Cálculo & Declaración Exacta</span>
-                    <span className="text-[11px] text-slate-400">Determinación según normativa SUNAT y leyes laborales.</span>
+                    <span className="text-[11px] text-slate-400">
+                      Determinación según normativa SUNAT y leyes laborales.
+                    </span>
                   </div>
                 </div>
 
@@ -383,7 +518,9 @@ export const DailyVideoSection: React.FC = () => {
                   <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
                   <div>
                     <span className="font-bold text-white block">Protección Contra Multas</span>
-                    <span className="text-[11px] text-slate-400">Evita sanciones y contingencias ante SUNAFIL y SUNAT.</span>
+                    <span className="text-[11px] text-slate-400">
+                      Evita sanciones y contingencias ante SUNAFIL y SUNAT.
+                    </span>
                   </div>
                 </div>
               </div>
@@ -406,21 +543,18 @@ export const DailyVideoSection: React.FC = () => {
               {/* Advisor attribution */}
               <div className="flex items-center gap-3 pt-2 text-[11px] text-slate-400">
                 <span className="w-2 h-2 rounded-full bg-cyan-400" />
-                <span>Orientación diaria verificada por <strong>Jorge Pasache</strong> - Leader Consultores (Chincha, Perú).</span>
+                <span>
+                  Orientación diaria verificada por <strong>Jorge Pasache</strong> - Leader Consultores (Chincha, Perú).
+                </span>
               </div>
-
             </div>
-
           </div>
         ) : (
-          /* Case 2: NO VIDEO -> Video box is completely gone! Text expands and replaces the space */
+          /* Case 2: NO VIDEO -> Text expands across space */
           <div className="max-w-5xl mx-auto">
             <div className="bg-gradient-to-b from-[#091834] via-[#071329] to-[#040C1A] border-2 border-cyan-500/40 rounded-3xl p-6 sm:p-10 shadow-2xl shadow-cyan-950/50 relative overflow-hidden space-y-6">
-              
-              {/* Ambient Glow */}
               <div className="absolute top-0 right-0 w-96 h-96 bg-cyan-500/5 rounded-full blur-3xl pointer-events-none" />
 
-              {/* Top metadata tags */}
               <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-800 relative z-10">
                 <div className="flex items-center gap-2">
                   <span className="px-3.5 py-1 rounded-full bg-cyan-950 border border-cyan-400/40 text-xs font-bold text-cyan-300 uppercase tracking-wide shadow-sm">
@@ -438,21 +572,18 @@ export const DailyVideoSection: React.FC = () => {
                 </div>
               </div>
 
-              {/* Main Headline - Expands boldly across the space */}
               <div className="relative z-10">
                 <h3 className="text-2xl sm:text-3xl lg:text-4xl font-extrabold text-white leading-tight tracking-tight">
                   {videoData.title}
                 </h3>
               </div>
 
-              {/* Advisory Body Text - Replaces the space where the video was */}
               <div className="relative z-10 bg-[#061022]/90 backdrop-blur-md p-6 sm:p-8 rounded-2xl border border-slate-800 shadow-inner">
                 <p className="text-sm sm:text-base md:text-lg text-slate-200 leading-relaxed font-normal whitespace-pre-line">
                   {videoData.description}
                 </p>
               </div>
 
-              {/* 3-Column Highlights Grid replacing the layout space */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 relative z-10">
                 <div className="p-4 rounded-2xl bg-slate-900/90 border border-slate-800 flex items-start gap-3">
                   <CheckCircle2 className="w-5 h-5 text-cyan-400 shrink-0 mt-0.5" />
@@ -485,11 +616,12 @@ export const DailyVideoSection: React.FC = () => {
                 </div>
               </div>
 
-              {/* Bottom Actions Row */}
               <div className="pt-4 border-t border-slate-800 flex flex-col sm:flex-row items-center justify-between gap-4 relative z-10">
                 <div className="flex items-center gap-2.5 text-xs text-slate-400">
                   <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 shrink-0" />
-                  <span>Orientación verificada por <strong>Jorge Pasache</strong> - Leader Consultores (Chincha, Perú).</span>
+                  <span>
+                    Orientación verificada por <strong>Jorge Pasache</strong> - Leader Consultores (Chincha, Perú).
+                  </span>
                 </div>
 
                 <a
@@ -504,11 +636,9 @@ export const DailyVideoSection: React.FC = () => {
                   <span>Consultar por WhatsApp sobre este tema</span>
                 </a>
               </div>
-
             </div>
           </div>
         )}
-
       </div>
     </section>
   );
